@@ -55,6 +55,22 @@ public:
 #else
     static constexpr size_t kPipeMin = size_t(8) << 20;
 #endif
+    // From this compressed size on, a contents stream may inflate on several workers (on devices with
+    // at least four cores). The pipe reads pieces ahead of the interpreter while those workers run.
+    static constexpr size_t kContentsParMin = size_t(4) << 20;
+    // Android: the reader's tile workers already use up to three cores; the parallel inflater takes at
+    // most cores - 1 and 3 workers (nice'd tile workers keep getting time). Elsewhere flateParallel picks.
+    static bool wantParallel(const Stream* s, int& threads) {
+        threads = 0;
+        const unsigned cores = std::thread::hardware_concurrency();
+        if (s->len < kContentsParMin || cores < 4) return false;
+#if defined(__ANDROID__)
+        threads = int(std::min(cores - 1, 3u));
+#else
+        (void)cores;
+#endif
+        return true;
+    }
 
     template <class V>
     ContentChain(Document& doc, const V* arr, const Stream* single,
@@ -93,7 +109,10 @@ public:
             b.clear();
             const int64_t streamTotal = int64_t(s->len);
             if (progress_) progress_(progressUser_, 0, streamTotal);
-            if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
+            int parThreads = 0;
+            const bool par = wantParallel(s, parThreads);
+            if (s->len >= (par ? kContentsParMin : kPipeMin) &&
+                (pipe_ = InflatePipe::open(doc_, s, par, parThreads))) {
                 pipeEnd_ = false;
                 fill(b, kPiece);
                 reportProgress();
@@ -163,7 +182,11 @@ private:
                 }
                 const int64_t streamTotal = int64_t(so.s->len);
                 if (progress_) progress_(progressUser_, 0, streamTotal);
-                if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
+                int parThreads = 0;
+                const bool par = wantParallel(so.s, parThreads);
+                if (so.s->len >= (par ? kContentsParMin : kPipeMin) &&
+                    (pipe_ = InflatePipe::open(doc_, so.s, par, parThreads)))
+                    continue;
                 const size_t at = b.size();
                 bool dmg = false;
                 doc_.decode(so.s, scratch_, true, &dmg);

@@ -24,13 +24,14 @@ public:
     static constexpr size_t kPiece = size_t(1) << 20;
     // 'data' must stay valid until the pipe is destroyed; 'own' (decrypted data) is kept here for that.
     // 'parallel': a large stream may be inflated on several threads (for readers that keep up with that);
+    // 'threads': 0 lets flateParallel pick (min(cores, 16)); negative is not passed.
     // 'source', when 'data' lies in it, then gets back the memory of what has been read.
     InflatePipe(const uint8_t* data, size_t len, std::vector<uint8_t> own = {}, bool parallel = false,
-                const ByteSource* source = nullptr)
+                const ByteSource* source = nullptr, int threads = 0)
         : own_(std::move(own)) {
         if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
         total_ = len;
-        th_ = std::thread([this, data, len, parallel, source] {
+        th_ = std::thread([this, data, len, parallel, threads, source] {
             size_t released = 0;
             auto consumed = [this, &released, data, source](size_t k) {
                 consumed_.store(k, std::memory_order_relaxed);
@@ -46,7 +47,9 @@ public:
                 cv_.notify_all();
                 return true;
             };
-            if (!parallel || !flateParallel(data, len, push, 0, 0, consumed))
+            // The explicit piece size bypasses flateParallel's 32 MiB auto gate: the contents reader
+            // calls with streams from 4 MiB on and knows the interpreter keeps up with the pieces.
+            if (!parallel || !flateParallel(data, len, push, kPiece, threads, consumed))
                 flateChunks(
                     data, len, kPiece,
                     [&push](const uint8_t* b, size_t n) { return push(std::vector<uint8_t>(b, b + n)); },
@@ -90,12 +93,14 @@ public:
         return got;
     }
     // Opens a pipe over 's' when it is a plain Flate stream (else null).
-    static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s, bool parallel = false) {
+    static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s, bool parallel = false,
+                                             int threads = 0) {
         std::vector<uint8_t> dec;
         const uint8_t* data = nullptr;
         size_t len = 0;
         if (!doc.flateSource(s, dec, data, len)) return nullptr;
-        return std::make_unique<InflatePipe>(data, len, std::move(dec), parallel, parallel ? &doc.source() : nullptr);
+        return std::make_unique<InflatePipe>(data, len, std::move(dec), parallel,
+                                             parallel ? &doc.source() : nullptr, threads);
     }
 
 private:
